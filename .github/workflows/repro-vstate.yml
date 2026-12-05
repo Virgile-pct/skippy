@@ -1,0 +1,49 @@
+name: Repro version_state flake
+on:
+  push:
+    branches: ['repro/vstate-linux']
+permissions:
+  contents: read
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore the files from main (before only)
+        if: matrix.variant == 'before'
+        run: |
+          set -euo pipefail
+          for f in crates/skippy-analytics/src/version_state.rs \
+                   crates/skippy-analytics/src/version_state/tests.rs \
+                   crates/skippy-analytics/src/lib/tests.rs; do
+            git show 671bffb9:"$f" > "$f"
+          done
+          git diff --stat
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo test -p skippy-analytics --lib --no-run \
+            --features skippy-runtime/dynamic-native-runtime,skippy-serving/dynamic-native-runtime
+      - name: Run the lib tests 100 times
+        run: |
+          set -uo pipefail
+          fails=0
+          for i in $(seq 1 100); do
+            if ! cargo test -q -p skippy-analytics --lib \
+                 --features skippy-runtime/dynamic-native-runtime,skippy-serving/dynamic-native-runtime \
+                 > run.log 2>&1; then
+              fails=$((fails + 1))
+              echo "run $i failed:"
+              grep -E '^    [a-z_:]+$|panicked at' run.log | head -6
+            fi
+          done
+          echo "variant=${{ matrix.variant }} failed_runs=$fails of 100" | tee -a "$GITHUB_STEP_SUMMARY"
