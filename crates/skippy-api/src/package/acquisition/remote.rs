@@ -329,6 +329,7 @@ impl PackageAcquisition {
         admission: &PackageV2StageAdmissionDescriptor,
     ) -> Result<(String, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
+        tracing::warn!("SKIPPY_TIMING stage_hf_resolved");
         let package_dir = PathBuf::from(&local_ref);
         let manifest_path = package_dir.join("model-package.json");
         let manifest_bytes = fs::read(&manifest_path)
@@ -341,6 +342,7 @@ impl PackageAcquisition {
         let resolved = manifest
             .resolve_stage_admission(admission)
             .context("resolve exact package-v2 stage admission")?;
+        tracing::warn!("SKIPPY_TIMING stage_admission_resolved");
         let required = resolved
             .required_artifacts
             .iter()
@@ -357,6 +359,7 @@ impl PackageAcquisition {
                 .filter(|artifact| verify_package_v2_artifact(&package_dir, artifact).is_err())
                 .cloned()
                 .collect::<Vec<_>>();
+        tracing::warn!("SKIPPY_TIMING stage_artifacts_verified");
             if !missing.is_empty() {
                 let package_dir_for_download = package_dir.clone();
                 let required_for_download = required.clone();
@@ -414,6 +417,7 @@ impl PackageAcquisition {
         package_ref: &str,
     ) -> Result<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
         let local_ref = self.resolve_hf_package_to_local(package_ref, 0, 0, false, false)?;
+        tracing::warn!("SKIPPY_TIMING full_hf_resolved");
         let manifest_path = Path::new(&local_ref).join("model-package.json");
         let manifest: PackageManifestV2 =
             serde_json::from_slice(&fs::read(&manifest_path).with_context(|| {
@@ -425,6 +429,7 @@ impl PackageAcquisition {
             Path::new(&local_ref),
         )
         .context("resolve package-v2 metadata carrier")?;
+        tracing::warn!("SKIPPY_TIMING full_carrier_resolved");
         let mut sidecars = manifest.sidecars.clone();
         sidecars.sort();
         let admission = PackageV2StageAdmissionDescriptor {
