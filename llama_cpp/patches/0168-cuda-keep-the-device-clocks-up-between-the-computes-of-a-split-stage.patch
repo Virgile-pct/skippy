@@ -1,0 +1,752 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Skippy CI <ci@skippy.local>
+Date: Sat, 26 Dec 2026 14:30:00 +0100
+Subject: [PATCH] perf(cuda): keep the device clocks up between the computes of a split stage
+
+A stage of a split computes for a few milliseconds, then waits for its
+peers. The driver lowers the clocks of a mostly idle device, the memory
+clock by half, and every compute takes longer. Spin one thread on a
+stream of its own between two computes. It ends when the process has
+other work for the device, after 200 ms, or as soon as another process
+runs there. Only a stage that holds part of a model turns it on.
+GGML_CUDA_KEEP_AWAKE_MS changes the 200 ms, and 0 turns it off.
+---
+ ggml/include/ggml-backend.h              |   4 +
+ ggml/src/ggml-cuda/batch-copy.cu         |   2 +
+ ggml/src/ggml-cuda/command-timing.cu     |   2 +
+ ggml/src/ggml-cuda/common.cuh            |   4 +
+ ggml/src/ggml-cuda/diffusion-sampling.cu |   2 +
+ ggml/src/ggml-cuda/ggml-cuda.cu          |  18 ++
+ ggml/src/ggml-cuda/keep-awake.cu         | 200 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/keep-awake.cuh        |  31 ++++
+ ggml/src/ggml-cuda/receipt-digest.cu     |   2 +
+ src/skippy/model_loading.cpp             |  19 +++
+ tests/CMakeLists.txt                     |   1 +
+ tests/test-keep-awake.cpp                | 184 +++++++++++++++++++++
+ 12 files changed, 469 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/keep-awake.cu
+ create mode 100644 ggml/src/ggml-cuda/keep-awake.cuh
+ create mode 100644 tests/test-keep-awake.cpp
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index fc49fefef..5a497ea47 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -353,6 +353,10 @@ extern "C" {
+     // do the backend's trace spans on this thread.
+     typedef void (*ggml_backend_set_command_timing_tag_t)(uint64_t tag);
+ 
++    // The "ggml_backend_set_keep_awake" proc: after a compute, keep the device clocks up for a moment, until the next
++    // one. For callers that compute in short bursts. Off by default.
++    typedef void (*ggml_backend_set_keep_awake_t)(ggml_backend_t backend, bool keep_awake);
++
+     // Trace spans, exposed by a backend registry as the proc
+     // "ggml_backend_set_trace_span_callback": host-side backend work worth a
+     // timeline entry, such as compiling a kernel library or pipeline. A
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 87d88349a..0d7739a71 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -1,6 +1,7 @@
+ #include "batch-copy.cuh"
+ #include "common.cuh"
+ #include "ggml-cpp.h"
++#include "keep-awake.cuh"
+ 
+ #include <climits>
+ 
+@@ -156,6 +157,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+         return false;
+     }
++    ggml_cuda_keep_awake_stop();
+     // Register and map the CPU span for direct kernel access.
+     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
+     if (!mapping.host) {
+diff --git a/ggml/src/ggml-cuda/command-timing.cu b/ggml/src/ggml-cuda/command-timing.cu
+index 0de305871..ee7483b2e 100644
+--- a/ggml/src/ggml-cuda/command-timing.cu
++++ b/ggml/src/ggml-cuda/command-timing.cu
+@@ -1,4 +1,5 @@
+ #include "command-timing.cuh"
++#include "keep-awake.cuh"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -166,6 +167,7 @@ ggml_cuda_timed_copy ggml_cuda_copy_timing_begin(ggml_backend_cuda_context & ctx
+     }
+     // the async entry points do not select the device, and an event must be created on the stream's
+     ggml_cuda_set_device(ctx.device);
++    ggml_cuda_keep_awake_stop();
+     copy.start = ggml_cuda_timing_take_event(ctx);
+     CUDA_CHECK(cudaEventRecord(copy.start, ctx.stream()));
+     return copy;
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 9d6599c40..e88ddba1c 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1500,6 +1500,10 @@ struct ggml_backend_cuda_context {
+ 
+     explicit ggml_backend_cuda_context(int device);
+ 
++    // keep-awake.cuh
++    bool keep_awake           = false; // asked for by the owner of the backend
++    bool keep_awake_computing = false; // a compute ran since the last synchronize
++
+     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+ 
+     // command timing (command-timing.cuh); context id 0 until the first timed compute
+diff --git a/ggml/src/ggml-cuda/diffusion-sampling.cu b/ggml/src/ggml-cuda/diffusion-sampling.cu
+index 2347002d8..6b6a583a7 100644
+--- a/ggml/src/ggml-cuda/diffusion-sampling.cu
++++ b/ggml/src/ggml-cuda/diffusion-sampling.cu
+@@ -1,4 +1,5 @@
+ #include "diffusion-sampling.cuh"
++#include "keep-awake.cuh"
+ 
+ #include <cfloat>
+ #include <map>
+@@ -164,6 +165,7 @@ bool ggml_cuda_diffusion_sample(
+ 
+     std::lock_guard<std::mutex> lock(g_dg_devsample_mutex);
+     dg_devsample_scratch & s = g_dg_devsample[device];
++    ggml_cuda_keep_awake_stop();
+     dg_devsample_reserve(s, n_tokens);
+ 
+     CUDA_CHECK(cudaMemcpyAsync(s.u, u_host, (size_t) n_tokens * sizeof(float), cudaMemcpyHostToDevice, 0));
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3aca74ad5..6274a3c2a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -35,6 +35,7 @@
+ #include "ggml-cuda/fwht.cuh"
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
++#include "ggml-cuda/keep-awake.cuh"
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
+@@ -1031,6 +1032,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
++    ggml_cuda_keep_awake_free(*this);
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
+@@ -1104,6 +1106,7 @@ struct ggml_backend_cuda_buffer_context {
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
++        ggml_cuda_keep_awake_stop();
+         CUDA_CHECK(cudaFree(dev_ptr));
+     }
+ };
+@@ -1137,6 +1140,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+ 
+         if (padded_size > original_size) {
+             ggml_cuda_set_device(ctx->device);
++            ggml_cuda_keep_awake_stop();
+             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
+             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         }
+@@ -1148,6 +1152,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    ggml_cuda_keep_awake_stop();
+     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1271,6 +1276,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+         // in which case a same-device copy (not a peer copy) is required
+         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
+         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
++        ggml_cuda_keep_awake_stop();
+         const int64_t span_start = ggml_cuda_trace_span_start();
+         if (src_physical == dst_physical) {
+             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+@@ -1315,6 +1321,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+ #endif
+ 
+     ggml_cuda_set_device(dst_ctx->device);
++    ggml_cuda_keep_awake_stop();
+ 
+     for (size_t i = 0; i < n_tensors; i++) {
+         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
+@@ -1342,6 +1349,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    ggml_cuda_keep_awake_stop();
+     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1868,6 +1876,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ }
+ 
+ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    ggml_cuda_keep_awake_stop();
+     CUDA_CHECK(cudaFreeHost(buffer->context));
+ }
+ 
+@@ -3248,6 +3257,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         return false;
+     }
+ 
++    ggml_cuda_keep_awake_stop();
+     if (backend_src != backend_dst) {
+         // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
+         if (!cuda_ctx_dst->copy_event) {
+@@ -3301,6 +3311,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+ 
+     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+     ggml_cuda_command_timing_report(*cuda_ctx);
++    ggml_cuda_keep_awake_start(*cuda_ctx);
+ 
+     GGML_UNUSED(backend);
+ }
+@@ -3745,6 +3756,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    const ggml_cuda_keep_awake_compute keep_awake(*cuda_ctx);
+     // before any capture begins: the start event must stay outside the CUDA graph
+     ggml_cuda_command_timing_begin(*cuda_ctx, cgraph);
+ 
+@@ -3812,6 +3824,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
++    ggml_cuda_keep_awake_stop();
+     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
+ }
+ 
+@@ -5127,6 +5140,7 @@ static cudaError_t ggml_cuda_cachegen_synchronize(const std::vector<ggml_cuda_ca
+ }
+ 
+ static cudaError_t ggml_cuda_cachegen_release(std::vector<ggml_cuda_cachegen_staged_job> & jobs) {
++    ggml_cuda_keep_awake_stop();
+     cudaError_t first_error = cudaSuccess;
+     for (ggml_cuda_cachegen_staged_job & job : jobs) {
+         cudaError_t status = cudaSetDevice(job.physical_device);
+@@ -5321,6 +5335,7 @@ static bool ggml_cuda_cachegen_decode(
+         return ggml_cuda_cachegen_cuda_error(error, error_capacity, operation, failure);
+     };
+ 
++    ggml_cuda_keep_awake_stop();
+     for (ggml_cuda_cachegen_staged_job & job : staged_jobs) {
+         status = cudaSetDevice(job.physical_device);
+         if (status != cudaSuccess) {
+@@ -5397,6 +5412,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_set_command_timing_tag") == 0) {
+         return (void *)ggml_cuda_set_command_timing_tag;
+     }
++    if (strcmp(name, "ggml_backend_set_keep_awake") == 0) {
++        return (void *)ggml_backend_cuda_set_keep_awake;
++    }
+     if (strcmp(name, "ggml_backend_set_trace_span_callback") == 0) {
+         return (void *)ggml_cuda_set_trace_span_callback;
+     }
+diff --git a/ggml/src/ggml-cuda/keep-awake.cu b/ggml/src/ggml-cuda/keep-awake.cu
+new file mode 100644
+index 000000000..34db1623c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/keep-awake.cu
+@@ -0,0 +1,200 @@
++#include "keep-awake.cuh"
++
++#include "ggml-backend-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
++// Keeps a device more than half busy, which is enough, as long as a token goes round the split in about 300 ms.
++static constexpr int GGML_CUDA_KEEP_AWAKE_MS = 200;
++
++// well under the 2 s after which Windows resets a display device whose kernel doesn't end
++static constexpr int GGML_CUDA_KEEP_AWAKE_MAX_MS = 500;
++
++// Alone on the device, two reads of the timer are a few microseconds apart. A time slice lasts over a millisecond.
++static constexpr uint64_t GGML_CUDA_KEEP_AWAKE_GAP_NS = 500*1000;
++
++// how long to leave the device alone once another process was seen on it
++static constexpr int64_t GGML_CUDA_KEEP_AWAKE_RETRY_US = 1000*1000;
++
++// NVIDIA doesn't promise the timer on future devices. This many cycles, more than a millisecond has, end the thread without it.
++static constexpr int64_t GGML_CUDA_KEEP_AWAKE_CYCLES_PER_MS = 3000*1000;
++
++enum ggml_cuda_keep_awake_flag {
++    GGML_CUDA_KEEP_AWAKE_TICKET, // written by the host: the thread launched with this ticket or a lower one ends
++    GGML_CUDA_KEEP_AWAKE_SHARED, // written by the thread: another process runs on the device
++    GGML_CUDA_KEEP_AWAKE_COUNT,
++};
++
++// One per physical device for all the contexts of the process. A device runs a limited number of streams side by side
++// (CUDA_DEVICE_MAX_CONNECTIONS, 8 by default), so the compute of any context may have to wait for the thread.
++struct ggml_cuda_keep_awake_device {
++    std::mutex     mutex;
++    int            users        = 0;       // contexts that asked for it
++    int            computing    = 0;       // contexts that are queueing a compute
++    cudaStream_t   stream       = nullptr; // never destroyed, and neither are the flags
++    volatile int * flags        = nullptr; // host memory the device reads and writes
++    volatile int * device_flags = nullptr;
++    int            ticket       = 0;
++    int64_t        retry_us     = 0;
++
++    void stop() {
++        if (flags != nullptr) {
++            flags[GGML_CUDA_KEEP_AWAKE_TICKET] = ticket;
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++        }
++    }
++};
++
++static ggml_cuda_keep_awake_device ggml_cuda_keep_awake_devices[GGML_CUDA_MAX_DEVICES];
++
++static ggml_cuda_keep_awake_device & ggml_cuda_keep_awake_get(const ggml_backend_cuda_context & ctx) {
++    return ggml_cuda_keep_awake_devices[ggml_cuda_info().devices[ctx.device].physical_device];
++}
++
++static int ggml_cuda_keep_awake_ms() {
++    static const int max_ms = [] {
++        const char * value = getenv("GGML_CUDA_KEEP_AWAKE_MS");
++        return value == nullptr ? GGML_CUDA_KEEP_AWAKE_MS : std::min(std::max(atoi(value), 0), GGML_CUDA_KEEP_AWAKE_MAX_MS);
++    }();
++    return max_ms;
++}
++
++// %globaltimer goes on while the kernel is switched out, clock64() doesn't
++static __device__ __forceinline__ uint64_t globaltimer_ns() {
++    uint64_t t;
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++    return t;
++}
++
++static __global__ void keep_awake(volatile int * flags, const int ticket, const int max_ms) {
++    const uint64_t max_ns = 1000000*(uint64_t) max_ms;
++    const int64_t  max_cycles = GGML_CUDA_KEEP_AWAKE_CYCLES_PER_MS*max_ms;
++
++    const int64_t  start_cycles = clock64();
++    const uint64_t start = globaltimer_ns();
++    uint64_t last = start;
++
++    while (flags[GGML_CUDA_KEEP_AWAKE_TICKET] < ticket) {
++        const uint64_t now = globaltimer_ns();
++        if (now - last > GGML_CUDA_KEEP_AWAKE_GAP_NS) {
++            // the other process needs the device more, and keeps its clocks up
++            flags[GGML_CUDA_KEEP_AWAKE_SHARED] = 1;
++            return;
++        }
++        if (now - start > max_ns || clock64() - start_cycles > max_cycles) {
++            return;
++        }
++        last = now;
++    }
++}
++
++void ggml_backend_cuda_set_keep_awake(ggml_backend_t backend, bool keep_awake) {
++    ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_keep_awake_device & device = ggml_cuda_keep_awake_get(ctx);
++    keep_awake = keep_awake && ggml_cuda_keep_awake_ms() > 0;
++
++    std::lock_guard<std::mutex> lock(device.mutex);
++    device.users += (int) keep_awake - (int) ctx.keep_awake;
++    ctx.keep_awake = keep_awake;
++}
++
++void ggml_cuda_keep_awake_start(ggml_backend_cuda_context & ctx) {
++    if (!ctx.keep_awake_computing) {
++        return;
++    }
++    ctx.keep_awake_computing = false;
++
++    ggml_cuda_keep_awake_device & device = ggml_cuda_keep_awake_get(ctx);
++    std::lock_guard<std::mutex> lock(device.mutex);
++    if (device.users == 0 || device.computing > 0) {
++        return;
++    }
++
++    // a launch needs the device of its stream to be the current one
++    ggml_cuda_set_device(ctx.device);
++    if (device.stream == nullptr) {
++        CUDA_CHECK(cudaHostAlloc((void **) &device.flags, GGML_CUDA_KEEP_AWAKE_COUNT*sizeof(int), cudaHostAllocMapped));
++        std::fill_n(device.flags, GGML_CUDA_KEEP_AWAKE_COUNT, 0);
++        CUDA_CHECK(cudaHostGetDevicePointer((void **) &device.device_flags, (void *) device.flags, 0));
++        CUDA_CHECK(cudaStreamCreateWithFlags(&device.stream, cudaStreamNonBlocking));
++    }
++
++    const int64_t now_us = ggml_time_us();
++    if (device.flags[GGML_CUDA_KEEP_AWAKE_SHARED] != 0) {
++        device.flags[GGML_CUDA_KEEP_AWAKE_SHARED] = 0;
++        device.retry_us = now_us + GGML_CUDA_KEEP_AWAKE_RETRY_US;
++    }
++    if (now_us < device.retry_us) {
++        return;
++    }
++
++    device.stop(); // the thread that another context started
++    keep_awake<<<1, 1, 0, device.stream>>>(device.device_flags, ++device.ticket, ggml_cuda_keep_awake_ms());
++    CUDA_CHECK(cudaGetLastError());
++
++    // Windows may hold a launch back until the host asks about the stream
++    const cudaError_t status = cudaStreamQuery(device.stream);
++    if (status != cudaErrorNotReady) {
++        CUDA_CHECK(status);
++    }
++}
++
++void ggml_cuda_keep_awake_stop() {
++    for (ggml_cuda_keep_awake_device & device : ggml_cuda_keep_awake_devices) {
++        std::lock_guard<std::mutex> lock(device.mutex);
++        device.stop();
++    }
++}
++
++ggml_cuda_keep_awake_compute::ggml_cuda_keep_awake_compute(ggml_backend_cuda_context & ctx) : ctx(ctx) {
++    ggml_cuda_keep_awake_device & device = ggml_cuda_keep_awake_get(ctx);
++    std::lock_guard<std::mutex> lock(device.mutex);
++    ++device.computing;
++    device.stop();
++}
++
++ggml_cuda_keep_awake_compute::~ggml_cuda_keep_awake_compute() {
++    ggml_cuda_keep_awake_device & device = ggml_cuda_keep_awake_get(ctx);
++    std::lock_guard<std::mutex> lock(device.mutex);
++    --device.computing;
++    ctx.keep_awake_computing = true;
++}
++
++void ggml_cuda_keep_awake_free(ggml_backend_cuda_context & ctx) {
++    ggml_cuda_keep_awake_device & device = ggml_cuda_keep_awake_get(ctx);
++    std::lock_guard<std::mutex> lock(device.mutex);
++    device.users -= (int) ctx.keep_awake;
++    ctx.keep_awake = false;
++    device.stop();
++}
++
++#else
++
++void ggml_backend_cuda_set_keep_awake(ggml_backend_t backend, bool keep_awake) {
++    GGML_UNUSED(backend);
++    GGML_UNUSED(keep_awake);
++}
++
++void ggml_cuda_keep_awake_start(ggml_backend_cuda_context & ctx) {
++    GGML_UNUSED(ctx);
++}
++
++void ggml_cuda_keep_awake_stop() {
++}
++
++ggml_cuda_keep_awake_compute::ggml_cuda_keep_awake_compute(ggml_backend_cuda_context & ctx) : ctx(ctx) {
++}
++
++ggml_cuda_keep_awake_compute::~ggml_cuda_keep_awake_compute() {
++}
++
++void ggml_cuda_keep_awake_free(ggml_backend_cuda_context & ctx) {
++    GGML_UNUSED(ctx);
++}
++
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/keep-awake.cuh b/ggml/src/ggml-cuda/keep-awake.cuh
+new file mode 100644
+index 000000000..0a8fa9c9f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/keep-awake.cuh
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include "common.cuh"
++
++// A stage of a split computes for a few milliseconds, then waits for its peers. The driver sees a mostly idle device
++// and lowers its clocks within seconds, the memory clock by half, so every later compute takes longer.
++// Between two computes, one thread spinning on a stream of its own keeps the clocks up. It ends as soon as the process
++// has other work for the device or another process runs there, and after 200 ms.
++
++// the "ggml_backend_set_keep_awake" proc; GGML_CUDA_KEEP_AWAKE_MS changes the 200 ms, and 0 turns it off
++void ggml_backend_cuda_set_keep_awake(ggml_backend_t backend, bool keep_awake);
++
++// call once the stream is synchronized: the first call after a compute starts the thread
++void ggml_cuda_keep_awake_start(ggml_backend_cuda_context & ctx);
++
++// Call before work for a device that may wait for the thread: kernels, events, copies and memsets inside device memory,
++// and cudaFree and cudaFreeHost, which wait for every stream.
++void ggml_cuda_keep_awake_stop();
++
++// stops the thread for a compute, and keeps the other contexts from starting it until all kernels are queued
++struct ggml_cuda_keep_awake_compute {
++    explicit ggml_cuda_keep_awake_compute(ggml_backend_cuda_context & ctx);
++    ~ggml_cuda_keep_awake_compute();
++    ggml_cuda_keep_awake_compute(const ggml_cuda_keep_awake_compute &) = delete;
++    ggml_cuda_keep_awake_compute & operator=(const ggml_cuda_keep_awake_compute &) = delete;
++
++    ggml_backend_cuda_context & ctx;
++};
++
++// call before the context goes away
++void ggml_cuda_keep_awake_free(ggml_backend_cuda_context & ctx);
+diff --git a/ggml/src/ggml-cuda/receipt-digest.cu b/ggml/src/ggml-cuda/receipt-digest.cu
+index 469dcd1a7..4b4ff9476 100644
+--- a/ggml/src/ggml-cuda/receipt-digest.cu
++++ b/ggml/src/ggml-cuda/receipt-digest.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml-backend-impl.h"
+ #include "ggml-cuda.h"
++#include "keep-awake.cuh"
+ 
+ // BLAKE3 (unkeyed hash, 32-byte output), as in the reference implementation.
+ // One thread compresses one 1 KiB chunk of a message; a second pass merges a
+@@ -338,6 +339,7 @@ bool ggml_cuda_receipt_digest(
+ 
+     auto * ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_cuda_set_device(ctx->device);
++    ggml_cuda_keep_awake_stop();
+     cudaStream_t stream = ctx->stream();
+     const size_t desc_bytes = (size_t) n_descs * sizeof(receipt_desc);
+     const size_t base_bytes = n_bases * sizeof(uint64_t);
+diff --git a/src/skippy/model_loading.cpp b/src/skippy/model_loading.cpp
+index d7fff4c36..944bb456d 100644
+--- a/src/skippy/model_loading.cpp
++++ b/src/skippy/model_loading.cpp
+@@ -613,6 +613,22 @@ static bool skippy_off_discrete_devices(const llama_model & model) {
+             [](const auto & device) { return skippy_device_has_unified_memory(device.dev); });
+ }
+ 
++// A stage computes in short bursts, with waits for its peers in between that are long enough for a GPU to slow down.
++static void skippy_keep_devices_awake(ggml_backend_sched_t sched) {
++    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
++        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++        if (reg == nullptr) {
++            continue; // the tensor-split device
++        }
++        const auto set_keep_awake = reinterpret_cast<ggml_backend_set_keep_awake_t>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_keep_awake"));
++        if (set_keep_awake != nullptr) {
++            set_keep_awake(backend, true);
++        }
++    }
++}
++
+ static bool skippy_context_capacity(
+         const skippy_runtime_config * config,
+                          uint32_t   lane_count,
+@@ -901,6 +917,9 @@ enum skippy_status skippy_finish_model_open(
+         skippy_set_error(out_error, SKIPPY_STATUS_RUNTIME_ERROR, message);
+         return SKIPPY_STATUS_RUNTIME_ERROR;
+     }
++    if (!skippy_runtime_is_source_stage(config) || !skippy_runtime_is_terminal_stage(config)) {
++        skippy_keep_devices_awake(stage_model->ctx->get_sched());
++    }
+     skippy_apply_kv_memory_config(stage_model->ctx->get_memory(), config);
+     if (const auto * recurrent = skippy_memory_recurrent_adapter(stage_model->ctx->get_memory())) {
+         auto * pinned = skippy_checkpoint_pinned_type(*recurrent);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index e840a6b75..a80a5cffa 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -438,6 +438,7 @@ endif()
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
++llama_build_and_test(test-keep-awake.cpp LINK ggml)
+ # per-call cost of ordinary vs row-list decode attention; a tool, not a test
+ llama_build(test-flash-attn-rows-perf.cpp LINK ggml)
+ 
+diff --git a/tests/test-keep-awake.cpp b/tests/test-keep-awake.cpp
+new file mode 100644
+index 000000000..e684bc76c
+--- /dev/null
++++ b/tests/test-keep-awake.cpp
+@@ -0,0 +1,184 @@
++// ggml_backend_set_keep_awake keeps a device busy between two computes. It must not change a result, and nothing else may
++// wait for it to run out. Backends without the proc are skipped.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++static constexpr int CONTEXTS_PER_DEVICE = 3;
++static constexpr int ROUNDS              = 5;
++
++// a CUDA device is kept awake for 200 ms
++static constexpr double LIMIT_MS = 100.0;
++
++struct test_context {
++    ggml_backend_t        backend;
++    ggml_context *        ctx;
++    ggml_backend_buffer_t buffer;
++    ggml_cgraph *         graph;
++    ggml_tensor *         out;
++    ggml_tensor *         copy;
++    std::vector<float>    expected;
++
++    test_context(ggml_backend_dev_t dev, uint32_t seed) {
++        constexpr int64_t n = 256;
++
++        backend = ggml_backend_dev_init(dev, nullptr);
++        ctx     = ggml_init({ 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, /*no_alloc=*/ true });
++        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n);
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n);
++        // an outer product goes through cuBLAS, whose workspace is freed with the backend
++        out   = ggml_out_prod(ctx, a, b);
++        copy  = ggml_dup_tensor(ctx, out);
++        graph = ggml_new_graph(ctx);
++        ggml_build_forward_expand(graph, out);
++        buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++
++        std::mt19937 rng(seed);
++        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
++        for (ggml_tensor * tensor : { a, b }) {
++            std::vector<float> values(ggml_nelements(tensor));
++            std::generate(values.begin(), values.end(), [&]() { return uniform(rng); });
++            ggml_backend_tensor_set(tensor, values.data(), 0, ggml_nbytes(tensor));
++        }
++
++        start();
++        expected = result();
++    }
++
++    void start() {
++        GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
++    }
++
++    std::vector<float> result() {
++        ggml_backend_synchronize(backend);
++        return read(out);
++    }
++
++    static std::vector<float> read(const ggml_tensor * tensor) {
++        std::vector<float> values(ggml_nelements(tensor));
++        ggml_backend_tensor_get(tensor, values.data(), 0, ggml_nbytes(tensor));
++        return values;
++    }
++};
++
++static double slowest_ms = 0.0;
++
++template <typename F>
++static void timed(F && step) {
++    const auto start = std::chrono::steady_clock::now();
++    step();
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    slowest_ms = std::max(slowest_ms, ms);
++}
++
++static bool report(const char * what, bool same) {
++    const bool ok = same && slowest_ms < LIMIT_MS;
++    printf("%s: %s, results %s, the slowest step took %.1f ms\n",
++            what, ok ? "OK" : "FAILED", same ? "match" : "differ", slowest_ms);
++    slowest_ms = 0.0;
++    return ok;
++}
++
++int main() {
++    // By default CUDA runs 8 streams of a device side by side, and only the streams after them queue behind the others.
++    // With one, every stream does.
++#ifdef _WIN32
++    _putenv_s("CUDA_DEVICE_MAX_CONNECTIONS", "1");
++#else
++    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 1);
++#endif
++    ggml_backend_load_all();
++
++    std::vector<test_context> contexts;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        const auto set_keep_awake = (ggml_backend_set_keep_awake_t) ggml_backend_reg_get_proc_address(
++                ggml_backend_dev_backend_reg(dev), "ggml_backend_set_keep_awake");
++        if (set_keep_awake == nullptr) {
++            continue;
++        }
++        printf("testing %s\n", ggml_backend_dev_name(dev));
++        for (int j = 0; j < CONTEXTS_PER_DEVICE; ++j) {
++            contexts.emplace_back(dev, 42 + j);
++            // one is enough to keep the device awake, and the others have to get past it
++            set_keep_awake(contexts.back().backend, j == 0);
++        }
++    }
++
++    bool ok   = true;
++    bool same = true;
++    for (int round = 0; round < ROUNDS; ++round) {
++        for (test_context & context : contexts) {
++            timed([&]() {
++                context.start();
++                same = context.result() == context.expected && same;
++            });
++        }
++    }
++    ok = report("one compute after the other", same) && ok;
++
++    same = true;
++    for (int round = 0; round < ROUNDS; ++round) {
++        for (test_context & context : contexts) {
++            timed([&]() { context.start(); });
++        }
++        for (test_context & context : contexts) {
++            timed([&]() { same = context.result() == context.expected && same; });
++        }
++    }
++    ok = report("all computes at once", same) && ok;
++
++    // each step comes right after a compute, so that the device is kept awake
++    same = true;
++    for (test_context & context : contexts) {
++        test_context & next = contexts[(&context - contexts.data() + 1) % contexts.size()];
++        const std::vector<float> zeros(context.expected.size());
++
++        context.start();
++        context.result();
++        timed([&]() { ggml_backend_tensor_memset(context.copy, 0, 0, ggml_nbytes(context.copy)); });
++        same = test_context::read(context.copy) == zeros && same;
++
++        context.start();
++        context.result();
++        timed([&]() { ggml_backend_tensor_copy(context.out, context.copy); });
++        same = test_context::read(context.copy) == context.expected && same;
++
++        context.start();
++        context.result();
++        timed([&]() {
++            ggml_backend_tensor_copy_async(context.backend, next.backend, context.out, next.copy);
++            ggml_backend_synchronize(next.backend);
++        });
++        same = test_context::read(next.copy) == context.expected && same;
++    }
++    ok = report("copies and memsets", same) && ok;
++
++    // backwards, because the first context of a device is the one that keeps it awake
++    for (size_t i = contexts.size(); i-- > 0;) {
++        test_context & context = contexts[i];
++        const auto free_backend = [&]() { ggml_backend_free(context.backend); };
++        const auto free_buffer  = [&]() { ggml_backend_buffer_free(context.buffer); };
++
++        context.start();
++        context.result();
++        if (i % CONTEXTS_PER_DEVICE == 1) {
++            timed(free_buffer);
++            timed(free_backend);
++        } else {
++            timed(free_backend);
++            timed(free_buffer);
++        }
++        ggml_free(context.ctx);
++    }
++    ok = report("frees", true) && ok;
++
++    return ok ? 0 : 1;
++}
