@@ -128,7 +128,10 @@ impl<'lane> EmbeddedPrefill<'_, '_, 'lane> {
             None => begin_prediction_return_attempt(request, self.lane_scope)?,
         };
         self.report_prefill(prefill_token_count, prefill_timer, &metrics, cache_stats);
-        self.send_generation_config(downstream, &mut metrics)?;
+        let prediction_return_opened = prediction_return_attempt
+            .as_ref()
+            .is_some_and(PredictionReturnAttempt::opened);
+        self.send_generation_config(downstream, &mut metrics, prediction_return_opened)?;
         Ok(Some(CompletedPrefill {
             token_count: prefill_token_count,
             chain_cache_restored: metrics.chain_cache_restored,
@@ -564,6 +567,7 @@ impl<'lane> EmbeddedPrefill<'_, '_, 'lane> {
         &self,
         downstream: &mut TcpStream,
         metrics: &mut EmbeddedPrefillMetrics,
+        prediction_return_opened: bool,
     ) -> InferenceResult<()> {
         let request = self.request;
         if request
@@ -582,6 +586,7 @@ impl<'lane> EmbeddedPrefill<'_, '_, 'lane> {
             request.prompt_token_ids.len(),
             self.wire_sampling.clone(),
             request.chat_sampling_metadata,
+            prediction_return_opened,
         )?;
         let config_write_timer = PhaseTimer::start();
         crate::frontend::backend::write_downstream_or_emit_forward_error(

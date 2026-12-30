@@ -82,7 +82,7 @@ pub(super) fn handle_binary_restore_prefill_decode_control(
         configure_prediction_return_stream(
             config,
             topology,
-            PredictionReturnKey::from_message(&message),
+            &message,
             downstream_connect_timeout_secs,
             return_channels,
         );

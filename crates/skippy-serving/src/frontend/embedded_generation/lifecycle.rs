@@ -271,6 +271,12 @@ impl PredictionReturnAttempt<'_> {
         self.path
     }
 
+    /// Whether this stage opened the stream for the final stage's replies.
+    #[must_use]
+    pub(in crate::frontend) const fn opened(&self) -> bool {
+        matches!(self.path, DirectPredictionReturnPath::UpstreamOpened)
+    }
+
     #[must_use]
     pub(in crate::frontend) fn receiver(&self) -> &PredictionReturnReceiver {
         &self.receiver
