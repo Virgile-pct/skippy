@@ -649,17 +649,25 @@ with `gh workflow run ci-images.yml --ref main` after the workflow lands.
 
 Container jobs pull the compiler image by its planned digest. Private same-repository pulls use `GITHUB_TOKEN` with `packages: read`.
 
-### CUDA and ROCm compiler images
+### Linux runtime packaging and GPU compiler images
 
-The `CI images` workflow also builds
+The `CI images` workflow builds
+`ghcr.io/mesh-llm/skippy-ci-runtime`,
 `ghcr.io/mesh-llm/skippy-ci-cuda12`,
 `ghcr.io/mesh-llm/skippy-ci-cuda13`, and
-`ghcr.io/mesh-llm/skippy-ci-rocm` from digest-pinned vendor development
-images. CUDA 12.9.2 and 13.1.2 use separate images, matching `targets.json`, so
+`ghcr.io/mesh-llm/skippy-ci-rocm` on Ubuntu 22.04 (`glibc 2.35`, stock
+`libstdc++` `GLIBCXX_3.4.30`) from digest-pinned Ubuntu 22.04 and vendor
+development images. `skippy-ci-runtime` provides the non-GPU packaging baseline
+for Linux CPU and Vulkan runtime builds on x86_64 and ARM64 (`ubuntu2204` and
+`ubuntu2204-arm64` during cutover, leaving `latest` / `latest-arm64` on Ubuntu
+24.04 until `ci.yml` switches all Linux packaging jobs together). CUDA 12.9.2
+and 13.1.2 use separate images, matching
+`targets.json`, so
 each hosted runner only needs space for one toolkit. Both CUDA toolkits build
 on native x86_64 and ARM64 Ubuntu runners.
-Use `skippy-ci-cuda12:latest-arm64` and `skippy-ci-cuda13:latest-arm64` for
-Linux ARM64. The `latest` tags serve Linux x86_64. ROCm builds for Linux x86_64.
+Use `skippy-ci-runtime:ubuntu2204-arm64`, `skippy-ci-cuda12:ubuntu2204-arm64`,
+and `skippy-ci-cuda13:ubuntu2204-arm64` for
+Linux ARM64. The `ubuntu2204` tags serve Linux x86_64. ROCm builds for Linux x86_64.
 The ROCm image installs the Ubuntu libraries used by HSA and verifies the
 HIP loader dependency chain during the image build.
 Before pruning documentation, CUDA images retain the supplied toolkit's EULA
@@ -1041,9 +1049,14 @@ in `config/custom_providers/custom_llama-upgrade.json`. Dynamic JY profiles
 receive an entry for the selected model; a static profile missing it fails
 before launching Goose. Provider credentials remain in JY.
 `GOOSE_MODE=auto` keeps repair noninteractive and session naming is disabled.
-The repository variable `SKIPPY_UPGRADE_REPAIR_COMMAND` may override the command
-with a JSON argv array.
-The preflight verifies the selected executable without opening an agent session.
+The controller gives each Goose invocation up to 1,000 turns within the shared
+11h30 coding window. The repository variable `SKIPPY_UPGRADE_REPAIR_COMMAND`
+may override the command with a JSON argv array. An explicit `--max-turns`
+takes precedence. On a terminal JY gateway 500, 502, 503 or 504, the
+controller resumes the same named session after 5 and then 15 seconds,
+provided the shared coding deadline permits it. Authentication failures and
+other agent errors stop the run. The preflight verifies the selected executable
+without opening an agent session.
 Build, generation and repair subprocesses inherit the job environment, including
 Goose configuration, JY's job-scoped `JIANYANG_GATEWAY_TOKEN`, GitHub Actions
 command-file paths and the `ACTIONS_RUNTIME_TOKEN` used by sccache. Explicit
