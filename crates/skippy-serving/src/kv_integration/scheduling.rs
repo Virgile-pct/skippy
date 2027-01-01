@@ -83,6 +83,10 @@ pub(crate) fn unread_prefill_chunk_warning(
 
 /// The stage's prefill admission: the `SKIPPY_PREFILL_ADMISSION` override,
 /// else the configured one, warning when it leaves chunk settings unread.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy env knob; migrate to RuntimeConfig/StageConfig"
+)]
 pub(crate) fn stage_prefill_admission(
     config: &StageConfig,
     configured: StagePrefillAdmission,
