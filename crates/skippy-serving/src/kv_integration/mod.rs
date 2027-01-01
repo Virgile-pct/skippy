@@ -176,6 +176,10 @@ pub(crate) struct ExactStateByteLimits {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "legacy bool flags; replace with enum or typestate"
+)]
 pub struct KvStageIntegration {
     pub(crate) mode: StageKvMode,
     /// The in-process cache representation. Dense models keep native resident
