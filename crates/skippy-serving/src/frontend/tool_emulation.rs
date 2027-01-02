@@ -350,18 +350,30 @@ fn result_call_id(message: &GenerationMessage) -> Option<&str> {
 /// calls do. Their results can come in any order, so the text has to say which
 /// call each one answers. The result of a lone call follows it and needs no id.
 fn ids_of_concurrent_calls(messages: &[GenerationMessage]) -> BTreeSet<&str> {
-    let mut waiting: Vec<Option<&str>> = Vec::new();
+    let mut waiting: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+    let mut waiting_calls = 0;
     let mut concurrent = BTreeSet::new();
     for message in messages {
         if message.role == "tool" {
             let id = result_call_id(message);
-            if let Some(answered) = waiting.iter().position(|call| *call == id) {
-                waiting.remove(answered);
+            if let Some(calls) = waiting.get_mut(&id) {
+                waiting_calls -= 1;
+                *calls -= 1;
+                if *calls == 0 {
+                    waiting.remove(&id);
+                }
             }
         } else if let Some(calls) = message.extra.get("tool_calls").and_then(Value::as_array) {
-            waiting.extend(calls.iter().map(call_id));
-            if waiting.len() > 1 {
-                concurrent.extend(waiting.iter().flatten());
+            // Calls that already waited together are in the set.
+            let had_concurrent = waiting_calls > 1;
+            waiting_calls += calls.len();
+            for id in calls.iter().map(call_id) {
+                *waiting.entry(id).or_default() += 1;
+            }
+            if had_concurrent {
+                concurrent.extend(calls.iter().filter_map(call_id));
+            } else if waiting_calls > 1 {
+                concurrent.extend(waiting.keys().flatten());
             }
         }
     }
@@ -462,27 +474,36 @@ pub(super) fn has_tool_history(messages: &[GenerationMessage]) -> bool {
 /// templates require user and assistant turns to alternate.
 pub(super) fn join_consecutive_user_messages(messages: &mut Vec<GenerationMessage>) -> bool {
     let before = messages.len();
+    let mut kept_is_joined = false;
     messages.dedup_by(|next, kept| {
         if next.role != "user" || kept.role != "user" {
+            kept_is_joined = false;
             return false;
         }
-        kept.content = Some(joined_content(kept.content.as_ref(), next.content.as_ref()));
+        // A joined message is extended in place: a run can be long.
+        let first = match kept.content.take() {
+            Some(joined) if kept_is_joined => joined,
+            content => content_with_lead("", content.as_ref()),
+        };
+        kept.content = Some(joined_content(first, next.content.as_ref()));
+        kept_is_joined = true;
         true
     });
     messages.len() < before
 }
 
 /// `first` followed by `second`, keeping parts as [`content_with_lead`] does.
-fn joined_content(
-    first: Option<&MessageContent>,
-    second: Option<&MessageContent>,
-) -> MessageContent {
-    match (content_with_lead("", first), content_with_lead("", second)) {
-        (MessageContent::Text(first), MessageContent::Text(second)) => {
-            MessageContent::Text(format!("{first}\n\n{second}"))
+fn joined_content(first: MessageContent, second: Option<&MessageContent>) -> MessageContent {
+    match (first, content_with_lead("", second)) {
+        (MessageContent::Text(mut first), MessageContent::Text(second)) => {
+            first.push_str("\n\n");
+            first.push_str(&second);
+            MessageContent::Text(first)
         }
         (first, second) => {
-            MessageContent::Parts([content_parts(first), content_parts(second)].concat())
+            let mut parts = content_parts(first);
+            parts.extend(content_parts(second));
+            MessageContent::Parts(parts)
         }
     }
 }
@@ -960,6 +981,27 @@ mod tests {
     }
 
     #[test]
+    fn each_run_of_user_messages_joins_on_its_own() {
+        let mut messages = vec![
+            msg("user", "a"),
+            msg("user", "b"),
+            msg("assistant", "ok"),
+            msg("user", "c"),
+            msg("user", "d"),
+            msg("user", "e"),
+        ];
+        assert!(join_consecutive_user_messages(&mut messages));
+        assert_eq!(
+            messages,
+            [
+                msg("user", "a\n\nb"),
+                msg("assistant", "ok"),
+                msg("user", "c\n\nd\n\ne"),
+            ]
+        );
+    }
+
+    #[test]
     fn joined_user_messages_keep_their_images_in_order() {
         let image = |name: &str| MessageContentPart {
             content_type: "image_url".to_string(),
@@ -1061,6 +1103,24 @@ mod tests {
         assert!(!texts[2].contains("\"id\""), "{texts:?}");
         assert_eq!(texts[1], "Tool result: 7341");
         assert_eq!(texts[3], "Tool result: 3");
+    }
+
+    #[test]
+    fn calls_that_wait_together_across_messages_carry_their_ids() {
+        let history = [
+            calls(&["a"]),
+            calls(&["b"]),
+            calls(&["c"]),
+            result("c", "3"),
+            result("a", "1"),
+            result("b", "2"),
+            calls(&["d"]),
+            result("d", "4"),
+        ];
+        assert_eq!(
+            ids_of_concurrent_calls(&history),
+            BTreeSet::from(["a", "b", "c"])
+        );
     }
 
     #[test]
